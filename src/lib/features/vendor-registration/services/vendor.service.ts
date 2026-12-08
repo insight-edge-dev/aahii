@@ -1,518 +1,657 @@
 import { prisma } from "@/lib/prisma";
 import cloudinary from "@/lib/cloudinary";
-import { vendorSchema } from "@/lib/features/vendor-registration/validations/vendor";
+import {
+  toVendorFieldErrors,
+  vendorSchema,
+  type VendorInput,
+} from "@/lib/features/vendor-registration/validations/vendor";
+import {
+  VENDOR_DOCUMENT_KEYS,
+  VENDOR_DOCUMENT_LABELS,
+  getFileExtension,
+  getRequiredDocuments,
+  readDocumentHeader,
+  validateDocument,
+  type ServerDocumentIssue,
+  type VendorDocumentKey,
+} from "@/lib/features/vendor-registration/validations/documents";
+import type { VendorRegistrationErrorCode } from "@/lib/features/vendor-registration/types";
+import {
+  DocumentUploadError,
+  isConclusiveRollback,
+  isDatabaseUnavailableError,
+  isDuplicateVendorEmailError,
+  toSafeErrorLog,
+} from "./registration-errors";
 import { DocumentType, Prisma, VendorStatus } from "@prisma/client";
 import { randomUUID } from "crypto";
-import fs from "fs";
-import path from "path";
 
-const DEBUG_LOG_PATH = path.join(process.cwd(), "debug-log.txt");
-
-function logDebug(message: string, data?: any) {
-  const logEntry = `\n[${new Date().toISOString()}] ${message}\n${data ? JSON.stringify(data, null, 2) : ""}\n`;
-  fs.appendFileSync(DEBUG_LOG_PATH, logEntry);
-}
-
-const MAX_FILE_SIZE = 300 * 1024;
+/* ===================================================== */
+/* ================= REGISTRATION TYPES ================ */
+/* ===================================================== */
 
 type UploadedDocument = {
-
-  documentType: DocumentType;
-
+  documentType: VendorDocumentKey;
   fileUrl: string;
-
   publicId: string;
-
   originalName: string;
-
-  fileSize: number;
-
-  mimeType: string;
-
 };
 
-type VendorDocumentKey =
-  | "PAN_CARD"
-  | "CANCELLED_CHEQUE"
-  | "DECLARATION_FORM"
-  | "GST_CERTIFICATE"
-  | "MSME_CERTIFICATE"
-  | "AUTHORIZATION_CERTIFICATE"
-  | "TRADE_LICENSE"
-  | "ITR_YEAR_1"
-  | "ITR_YEAR_2"
-  | "PF_REGISTRATION"
-  | "ESIC_REGISTRATION"
-  | "CLRA_REGISTRATION";
-
-type DocumentRule = {
-  required?: true;
-  requiredIf?: (data:any)=>boolean;
+type StoredFile = {
+  publicId: string;
+  secureUrl: string;
+  resourceType: string;
 };
 
-const DOCUMENT_CONFIG:Record<VendorDocumentKey,DocumentRule> = {
-
-  PAN_CARD:{ required:true },
-
-  CANCELLED_CHEQUE:{ required:true },
-
-  DECLARATION_FORM:{ required:true },
-
-  GST_CERTIFICATE:{
-    requiredIf:(data)=>data.taxDetails.gstApplicable
-  },
-
-  MSME_CERTIFICATE:{
-    requiredIf:(data)=>data.taxDetails.msmeApplicable
-  },
-
-  AUTHORIZATION_CERTIFICATE:{
-    requiredIf:(data)=>data.documentFlags?.hasAuthorizationCertificate
-  },
-
-  TRADE_LICENSE:{
-    requiredIf:(data)=>data.documentFlags?.hasTradeLicense
-  },
-
-  ITR_YEAR_1:{
-    requiredIf:(data)=>data.documentFlags?.hasItrYear1
-  },
-
-  ITR_YEAR_2:{
-    requiredIf:(data)=>data.documentFlags?.hasItrYear2
-  },
-
-  PF_REGISTRATION:{
-    requiredIf:(data)=>data.documentFlags?.hasPfRegistration
-  },
-
-  ESIC_REGISTRATION:{
-    requiredIf:(data)=>data.documentFlags?.hasEsicRegistration
-  },
-
-  CLRA_REGISTRATION:{
-    requiredIf:(data)=>data.documentFlags?.hasClraRegistration
-  }
-
+export type VendorRegistrationRecord = {
+  vendorId: string;
+  data: VendorInput;
+  documents: UploadedDocument[];
 };
-const ALLOWED_MIME = ["application/pdf"];
 
-function isValidFile(file: File) {
-  return (
-    file.type.startsWith("image/") ||
-    ALLOWED_MIME.includes(file.type)
-  );
+/** What reconciliation reads back for a registration attempt. */
+export type StoredRegistration = {
+  vendorId: string;
+  email: string;
+  documents: { documentType: VendorDocumentKey; publicId: string }[];
+};
+
+/**
+ * External effects of a registration. Injectable so the flow can be tested
+ * without a database or Cloudinary account.
+ */
+export type VendorRegistrationDeps = {
+  findVendorIdByEmail(email: string): Promise<string | null>;
+  saveRegistration(record: VendorRegistrationRecord): Promise<void>;
+  uploadDocument(input: { buffer: Buffer; folder: string }): Promise<StoredFile>;
+  destroyDocument(publicId: string, resourceType: string): Promise<unknown>;
+  /** Reads a registration back by id, to settle an uncertain commit. */
+  findRegistration(vendorId: string): Promise<StoredRegistration | null>;
+  /** Delay used between reconciliation attempts and for their timeouts. */
+  wait(ms: number): Promise<void>;
+};
+
+export type VendorRegistrationFailure = {
+  success: false;
+  status: 400 | 409 | 413 | 422 | 500 | 503;
+  code: VendorRegistrationErrorCode;
+  message: string;
+  fieldErrors?: Record<string, string>;
+  documentIssues?: Partial<Record<VendorDocumentKey, ServerDocumentIssue>>;
+  missingDocuments?: VendorDocumentKey[];
+  reference?: string;
+};
+
+type FailureExtras = Pick<
+  VendorRegistrationFailure,
+  "fieldErrors" | "documentIssues" | "missingDocuments" | "reference"
+>;
+
+export type VendorRegistrationResult =
+  | { success: true; status: 201; vendorId: string }
+  | VendorRegistrationFailure;
+
+function fail(
+  status: VendorRegistrationFailure["status"],
+  code: VendorRegistrationErrorCode,
+  message: string,
+  extra: FailureExtras = {},
+): VendorRegistrationFailure {
+  return { success: false, status, code, message, ...extra };
 }
+
+/* ===================================================== */
+/* ================= DEFAULT DEPENDENCIES ============== */
+/* ===================================================== */
+
+/** Strips control characters and caps length before storing a client filename. */
+function sanitizeOriginalName(name: string): string {
+  const cleaned = name.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  return (cleaned || "uploaded-file").slice(0, 255);
+}
+
+async function saveRegistrationWithPrisma({
+  vendorId,
+  data,
+  documents,
+}: VendorRegistrationRecord): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await tx.vendor.create({
+      data: {
+        id: vendorId,
+        entityName: data.entityName,
+        email: data.email,
+        website: data.website ?? null,
+        status: VendorStatus.PENDING,
+      },
+    });
+
+    await tx.vendorCategory.createMany({
+      data: data.category.map((category) => ({ vendorId, category })),
+    });
+
+    const communication = data.communicationAddress.sameAsRegistered
+      ? data.registeredAddress
+      : data.communicationAddress;
+
+    await tx.vendorAddress.create({
+      data: {
+        vendorId,
+        registeredAddress: data.registeredAddress.address,
+        registeredPin: data.registeredAddress.pin,
+        registeredContact: data.registeredAddress.contactNumber,
+        sameAsRegistered: data.communicationAddress.sameAsRegistered,
+        communicationAddress: communication.address,
+        communicationPin: communication.pin,
+        communicationContact: communication.contactNumber,
+      },
+    });
+
+    const tax = data.taxDetails;
+    const gst = tax.gstApplicable ? tax : null;
+    const msme = tax.msmeApplicable ? tax : null;
+
+    await tx.vendorTaxDetails.create({
+      data: {
+        vendorId,
+        panNumber: tax.panNumber,
+        cinNumber: tax.cinNumber ?? null,
+        gstApplicable: tax.gstApplicable,
+        gstRegistrationType: gst?.gstRegistrationType ?? null,
+        gstNumber: gst?.gstNumber ?? null,
+        msmeApplicable: tax.msmeApplicable,
+        msmeNumber: msme?.msmeNumber ?? null,
+        msmeType: msme?.msmeType ?? null,
+        msmeClass: msme?.msmeClass ?? null,
+      },
+    });
+
+    const business = data.businessDetails;
+
+    await tx.vendorBusinessDetails.create({
+      data: {
+        vendorId,
+        establishmentType: business.establishmentType,
+        keyProducts: business.keyProducts,
+        specificProducts: business.specificProducts,
+        hasRelationWithAGIHF: business.hasRelationWithAGIHF,
+        relationDetails: business.hasRelationWithAGIHF
+          ? (business.relationDetails ?? null)
+          : null,
+      },
+    });
+
+    await tx.vendorApplicant.create({
+      data: {
+        vendorId,
+        applicantName: data.applicant.applicantName,
+        authorisedPerson: data.applicant.authorisedPerson,
+      },
+    });
+
+    if (documents.length) {
+      await tx.vendorDocument.createMany({
+        data: documents.map((doc) => ({
+          vendorId,
+          documentType: doc.documentType as DocumentType,
+          fileUrl: doc.fileUrl,
+          publicId: doc.publicId,
+          originalName: doc.originalName,
+        })),
+      });
+    }
+  });
+}
+
+export const defaultVendorRegistrationDeps: VendorRegistrationDeps = {
+  async findVendorIdByEmail(email) {
+    // Case-insensitive so records stored before emails were normalised
+    // still count as duplicates.
+    const vendor = await prisma.vendor.findFirst({
+      where: { email: { equals: email, mode: "insensitive" } },
+      select: { id: true },
+    });
+    return vendor?.id ?? null;
+  },
+
+  saveRegistration: saveRegistrationWithPrisma,
+
+  uploadDocument({ buffer, folder }) {
+    return new Promise<StoredFile>((resolve, reject) => {
+      cloudinary.uploader
+        .upload_stream({ resource_type: "auto", folder }, (error, result) => {
+          if (error || !result) {
+            return reject(error ?? new Error("Cloudinary returned no result"));
+          }
+          resolve({
+            publicId: result.public_id,
+            secureUrl: result.secure_url,
+            resourceType: result.resource_type,
+          });
+        })
+        .end(buffer);
+    });
+  },
+
+  destroyDocument(publicId, resourceType) {
+    return cloudinary.uploader.destroy(publicId, {
+      resource_type: resourceType,
+      invalidate: true,
+    });
+  },
+
+  async findRegistration(vendorId) {
+    const vendor = await prisma.vendor.findUnique({
+      where: { id: vendorId },
+      select: {
+        id: true,
+        email: true,
+        documents: { select: { documentType: true, publicId: true } },
+      },
+    });
+    if (!vendor) return null;
+    return {
+      vendorId: vendor.id,
+      email: vendor.email,
+      documents: vendor.documents.map((doc) => ({
+        documentType: doc.documentType as VendorDocumentKey,
+        publicId: doc.publicId,
+      })),
+    };
+  },
+
+  wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
 /* ===================================================== */
 /* ================= REGISTER VENDOR =================== */
 /* ===================================================== */
 
-export async function registerVendor(formData: FormData) {
+const isFileLike = (value: unknown): value is Blob =>
+  value instanceof Blob && typeof value.arrayBuffer === "function";
 
+type DocumentRejection = {
+  document: VendorDocumentKey;
+  code: ServerDocumentIssue;
+  extension: string | null;
+  declaredType: string;
+  size: number;
+};
+
+/**
+ * Bounds for confirming a registration whose commit outcome is uncertain:
+ * up to three read-backs, each limited to a few seconds.
+ */
+export const RECONCILIATION = {
+  delaysMs: [0, 1000, 2000],
+  attemptTimeoutMs: 5000,
+} as const;
+
+export async function registerVendor(
+  formData: FormData,
+  deps: VendorRegistrationDeps = defaultVendorRegistrationDeps,
+): Promise<VendorRegistrationResult> {
+  /* ================= Parse payload ================= */
+
+  const rawEntries = formData.getAll("vendorData");
+
+  if (rawEntries.length > 1) {
+    return fail(400, "INVALID_PAYLOAD", "The registration data was sent more than once.");
+  }
+
+  const raw = rawEntries[0];
+
+  if (!raw || typeof raw !== "string") {
+    return fail(400, "INVALID_PAYLOAD", "The registration data is missing.");
+  }
+
+  let jsonPayload: unknown;
+
+  try {
+    jsonPayload = JSON.parse(raw);
+  } catch {
+    return fail(400, "INVALID_PAYLOAD", "The registration data could not be read.");
+  }
+
+  const parsed = vendorSchema.safeParse(jsonPayload);
+
+  if (!parsed.success) {
+    return fail(400, "VALIDATION_FAILED", "Please correct the highlighted fields.", {
+      fieldErrors: toVendorFieldErrors(parsed.error),
+    });
+  }
+
+  const data = parsed.data;
+
+  /* ================= Collect documents ================= */
+
+  const files = new Map<VendorDocumentKey, File>();
+  /** Keys with at least one file attached, valid or not. */
+  const provided = new Set<VendorDocumentKey>();
+  const documentErrors: Record<string, string> = {};
+  const documentIssues: Partial<Record<VendorDocumentKey, ServerDocumentIssue>> = {};
+  const rejections: DocumentRejection[] = [];
+
+  for (const key of VENDOR_DOCUMENT_KEYS) {
+    const entries = formData.getAll(key).filter(isFileLike) as File[];
+    if (!entries.length) continue;
+
+    provided.add(key);
+
+    if (entries.length > 1) {
+      documentErrors[key] = `Upload a single file for ${VENDOR_DOCUMENT_LABELS[key]}.`;
+      documentIssues[key] = "MULTIPLE_FILES";
+      rejections.push({
+        document: key,
+        code: "MULTIPLE_FILES",
+        extension: null,
+        declaredType: "",
+        size: 0,
+      });
+      continue;
+    }
+
+    files.set(key, entries[0]);
+  }
+
+  /* ================= Validate every document before any upload ================= */
+
+  let onlySizeIssues = true;
+
+  for (const [key, file] of files) {
+    const info = { name: file.name ?? "", size: file.size, type: file.type ?? "" };
+    const result = validateDocument(key, info, await readDocumentHeader(file));
+
+    if (!result.ok) {
+      documentErrors[key] = result.issue.message;
+      documentIssues[key] = result.issue.code;
+      if (result.issue.code !== "FILE_TOO_LARGE") onlySizeIssues = false;
+      rejections.push({
+        document: key,
+        code: result.issue.code,
+        extension: getFileExtension(info.name),
+        declaredType: info.type,
+        size: info.size,
+      });
+    }
+  }
+
+  if (rejections.some((r) => r.code === "MULTIPLE_FILES")) onlySizeIssues = false;
+
+  const missingDocuments = getRequiredDocuments(data).filter((key) => !provided.has(key));
+
+  if (rejections.length) {
+    // Only metadata is logged: no filenames, contents or vendor details.
+    console.warn("[vendor-registration] documents rejected", { rejections });
+  }
+
+  if (missingDocuments.length) {
+    for (const key of missingDocuments) {
+      documentErrors[key] ??= `${VENDOR_DOCUMENT_LABELS[key]} is required.`;
+      documentIssues[key] ??= "MISSING";
+    }
+    return fail(400, "MISSING_DOCUMENTS", "Please upload all required documents.", {
+      fieldErrors: documentErrors,
+      documentIssues,
+      missingDocuments,
+    });
+  }
+
+  if (rejections.length) {
+    return onlySizeIssues
+      ? fail(413, "DOCUMENT_TOO_LARGE", "One or more documents exceed the 300 KB limit.", {
+          fieldErrors: documentErrors,
+          documentIssues,
+        })
+      : fail(
+          422,
+          "INVALID_DOCUMENT",
+          "One or more documents are not valid PDF, JPG, JPEG or PNG files.",
+          { fieldErrors: documentErrors, documentIssues },
+        );
+  }
+
+  /* ================= Duplicate check (nothing uploaded yet) ================= */
+
+  // The vendor id doubles as the registration attempt id: it is generated
+  // before anything is stored, names the upload folder and is used to read
+  // the record back if the commit outcome is uncertain.
   const vendorId = randomUUID();
 
-  const uploadedPublicIds:string[] = [];
-
-  const isFileLike = (value:unknown): value is Blob =>
-    value instanceof Blob &&
-    typeof (value as Blob).arrayBuffer === "function";
-
-  try{
-
-    /* ================= Parse payload ================= */
-
-    const raw = formData.get("vendorData");
-
-    if(!raw || typeof raw !== "string"){
-
-      return {
-        success:false,
-        status:400,
-        message:"Invalid payload"
-      };
-
+  try {
+    if (await deps.findVendorIdByEmail(data.email)) {
+      return duplicateVendor();
     }
-
-    let jsonPayload:any;
-
-    try{
-      jsonPayload = JSON.parse(raw);
-    }
-    catch{
-
-      return {
-        success:false,
-        status:400,
-        message:"Invalid JSON"
-      };
-
-    }
-
-    const parsed = vendorSchema.safeParse(jsonPayload);
-
-    if(!parsed.success){
-
-      return {
-        success:false,
-        status:400,
-        message:"Validation failed",
-        errors:parsed.error.flatten()
-      };
-
-    }
-
-    const data = parsed.data;
-
-    /* ================= Duplicate check ================= */
-
-    const existing = await prisma.vendor.findUnique({
-      where:{ email:data.email }
-    });
-
-    if(existing){
-
-      return {
-        success:false,
-        status:409,
-        message:"Vendor already exists"
-      };
-
-    }
-
-    /* ================= Build required docs ================= */
-
-    const requiredDocs:VendorDocumentKey[] = [];
-
-    for(const doc of Object.keys(DOCUMENT_CONFIG) as VendorDocumentKey[]){
-
-      const config = DOCUMENT_CONFIG[doc];
-
-      if(config.required === true){
-        requiredDocs.push(doc);
-        continue;
-      }
-
-      if(config.requiredIf?.(data)){
-        requiredDocs.push(doc);
-      }
-
-    }
-
-    /* ================= Validate missing docs ================= */
-
-    const missingDocs:VendorDocumentKey[] = [];
-
-    for(const doc of requiredDocs){
-
-      const file = formData.get(doc);
-
-      if(!isFileLike(file)){
-        missingDocs.push(doc);
-      }
-
-    }
-
-    if(missingDocs.length){
-
-      return {
-        success:false,
-        status:400,
-        message:"Missing required documents",
-        missingDocs
-      };
-
-    }
-
-    /* ================= Upload only provided docs ================= */
-
-    const providedDocs =
-    Array.from(formData.keys())
-    .filter(k => k in DOCUMENT_CONFIG) as VendorDocumentKey[];
-
-    const uploadDocs =
-    new Set<VendorDocumentKey>([
-      ...requiredDocs,
-      ...providedDocs
-    ]);
-
-const uploadedDocuments = [] as UploadedDocument[];
-    for(const docType of uploadDocs){
-
-      const file = formData.get(docType);
-
-      if(!isFileLike(file)) continue;
-
-      const typedFile = file as File;
-
-      /* MIME validation */
-
-      if(
-        !typedFile.type.startsWith("image/") &&
-        !ALLOWED_MIME.includes(typedFile.type)
-      ){
-
-        throw new Error(`${docType} invalid file type`);
-
-      }
-
-      /* Size validation */
-
-      if(typedFile.size > MAX_FILE_SIZE){
-
-        throw new Error(`${docType} exceeds 300KB`);
-
-      }
-
-      /* Upload */
-
-      const buffer = Buffer.from(
-        await typedFile.arrayBuffer()
-      );
-
-      const upload = await new Promise<{
-        secure_url:string;
-        public_id:string;
-      }>((resolve,reject)=>{
-
-        cloudinary.uploader.upload_stream(
-
-          {
-            resource_type:"auto",
-            folder:`aahii/vendor-request/${vendorId}`
-          },
-
-          (error,result)=>{
-
-            if(error || !result){
-              return reject(error);
-            }
-
-            resolve(result as any);
-
-          }
-
-        ).end(buffer);
-
-      });
-
-      uploadedPublicIds.push(upload.public_id);
-
-      uploadedDocuments.push({
-
-        documentType:docType as DocumentType,
-
-        fileUrl:upload.secure_url,
-
-        publicId:upload.public_id,
-
-        originalName:typedFile.name ?? "uploaded-file",
-
-        fileSize:typedFile.size,
-
-        mimeType:typedFile.type
-
-      });
-
-    }
-
-    /* ================= DB TRANSACTION ================= */
-
-    await prisma.$transaction(async(tx)=>{
-
-      await tx.vendor.create({
-
-        data:{
-          id:vendorId,
-          entityName:data.entityName,
-          email:data.email,
-          website:data.website ?? null,
-          status:VendorStatus.PENDING
-        }
-
-      });
-
-      await tx.vendorCategory.createMany({
-
-        data:data.category.map(cat=>({
-
-          vendorId,
-          category:cat
-
-        }))
-
-      });
-
-      await tx.vendorAddress.create({
-
-        data:{
-
-          vendorId,
-
-          registeredAddress:
-            data.registeredAddress.address,
-
-          registeredPin:
-            data.registeredAddress.pin,
-
-          registeredContact:
-            data.registeredAddress.contactNumber,
-
-          sameAsRegistered:
-            data.communicationAddress.sameAsRegistered,
-
-          communicationAddress:
-            data.communicationAddress.sameAsRegistered
-            ? data.registeredAddress.address
-            : data.communicationAddress.address,
-
-          communicationPin:
-            data.communicationAddress.sameAsRegistered
-            ? data.registeredAddress.pin
-            : data.communicationAddress.pin,
-
-          communicationContact:
-            data.communicationAddress.sameAsRegistered
-            ? data.registeredAddress.contactNumber
-            : data.communicationAddress.contactNumber
-
-        }
-
-      });
-
-      const tax = data.taxDetails;
-
-      const gst = tax.gstApplicable ? tax : null;
-      const msme = tax.msmeApplicable ? tax : null;
-
-      await tx.vendorTaxDetails.create({
-
-        data:{
-
-          vendorId,
-
-          panNumber:tax.panNumber,
-
-          cinNumber:tax.cinNumber ?? null,
-
-          gstApplicable:tax.gstApplicable,
-
-          gstRegistrationType:
-            gst?.gstRegistrationType ?? null,
-
-          gstNumber:
-            gst?.gstNumber ?? null,
-
-          msmeApplicable:tax.msmeApplicable,
-
-          msmeNumber:
-            msme?.msmeNumber ?? null,
-
-          msmeType:
-            msme?.msmeType ?? null,
-
-          msmeClass:
-            msme?.msmeClass ?? null
-
-        }
-
-      });
-
-      await tx.vendorBusinessDetails.create({
-
-        data:{
-
-          vendorId,
-
-          establishmentType:
-            data.businessDetails.establishmentType,
-
-          keyProducts:
-            data.businessDetails.keyProducts,
-
-          specificProducts:
-            data.businessDetails.specificProducts,
-
-          hasRelationWithAGIHF:
-            data.businessDetails.hasRelationWithAGIHF,
-
-          relationDetails:
-            data.businessDetails.relationDetails ?? null
-
-        }
-
-      });
-
-      await tx.vendorApplicant.create({
-
-        data:{
-
-          vendorId,
-
-          applicantName:
-            data.applicant.applicantName,
-
-          authorisedPerson:
-            data.applicant.authorisedPerson
-
-        }
-
-      });
-
-      if(uploadedDocuments.length){
-
-        await tx.vendorDocument.createMany({
-
-          data:uploadedDocuments.map(doc=>({
-
-            vendorId,
-            documentType:doc.documentType,
-            fileUrl:doc.fileUrl,
-            publicId:doc.publicId,
-            originalName:doc.originalName
-
-          }))
-
+  } catch (error) {
+    console.error("[vendor-registration] duplicate check failed", toSafeErrorLog(error));
+    return isDatabaseUnavailableError(error) ? serviceUnavailable() : internalError();
+  }
+
+  /* ================= Upload (nothing in the database yet) ================= */
+
+  const storedFiles: StoredFile[] = [];
+  const documents: UploadedDocument[] = [];
+
+  try {
+    for (const [key, file] of files) {
+      let stored: StoredFile;
+
+      try {
+        stored = await deps.uploadDocument({
+          buffer: Buffer.from(await file.arrayBuffer()),
+          folder: `aahii/vendor-request/${vendorId}`,
         });
-
+      } catch (error) {
+        throw new DocumentUploadError(key, error);
       }
 
-    });
-
-    return {
-
-      success:true,
-
-      status:201,
-
-      vendorId
-
-    };
-
-  }
-  catch(error){
-
-    await Promise.allSettled(
-
-      uploadedPublicIds.map(id =>
-        cloudinary.uploader.destroy(id)
-      )
-
+      storedFiles.push(stored);
+      documents.push({
+        documentType: key,
+        fileUrl: stored.secureUrl,
+        publicId: stored.publicId,
+        originalName: sanitizeOriginalName(file.name ?? ""),
+      });
+    }
+  } catch (error) {
+    // Safe to clean up: no database write has been attempted.
+    await removeStoredFiles(storedFiles, deps);
+    console.error("[vendor-registration] upload failed", toSafeErrorLog(error));
+    return fail(
+      500,
+      "DOCUMENT_UPLOAD_FAILED",
+      "We couldn't upload your documents. Please try again.",
     );
-
-    console.error(error);
-
-    return {
-
-      success:false,
-
-      status:500,
-
-      message:"Vendor registration failed"
-
-    };
-
   }
 
+  /* ================= Save ================= */
+
+  try {
+    await deps.saveRegistration({ vendorId, data, documents });
+    return { success: true, status: 201, vendorId };
+  } catch (error) {
+    return handleSaveFailure(error, { vendorId, email: data.email, storedFiles, deps });
+  }
+}
+
+/* ================= Save failure handling ================= */
+
+type SaveFailureContext = {
+  vendorId: string;
+  email: string;
+  storedFiles: StoredFile[];
+  deps: VendorRegistrationDeps;
+};
+
+async function handleSaveFailure(
+  error: unknown,
+  { vendorId, email, storedFiles, deps }: SaveFailureContext,
+): Promise<VendorRegistrationResult> {
+  // The database rejected the transaction, so nothing was committed.
+  if (isConclusiveRollback(error)) {
+    await removeStoredFiles(storedFiles, deps);
+
+    if (isDuplicateVendorEmailError(error)) return duplicateVendor();
+
+    console.error("[vendor-registration] registration failed", {
+      reference: vendorId,
+      ...toSafeErrorLog(error),
+    });
+    return internalError();
+  }
+
+  // Connection lost, timeout or unknown error: the commit may or may not
+  // have happened. Read the attempt back before deciding anything.
+  console.error("[vendor-registration] commit outcome uncertain, reconciling", {
+    reference: vendorId,
+    ...toSafeErrorLog(error),
+  });
+
+  const outcome = await reconcileRegistration({ vendorId, email, storedFiles, deps });
+
+  switch (outcome.kind) {
+    case "confirmed":
+      console.warn("[vendor-registration] registration confirmed by reconciliation", {
+        reference: vendorId,
+      });
+      return { success: true, status: 201, vendorId };
+
+    case "email-owned-by-other-vendor":
+      // Our transaction can never commit: the email's unique constraint is
+      // held by a different vendor. Cleanup is safe.
+      await removeStoredFiles(storedFiles, deps);
+      return duplicateVendor();
+
+    case "unconfirmed":
+      // Documents are kept: deleting them could leave a committed vendor
+      // pointing at missing files.
+      console.error("[vendor-registration] outcome unconfirmed, documents retained", {
+        reference: vendorId,
+        reason: outcome.reason,
+        uploadFolder: `aahii/vendor-request/${vendorId}`,
+        documentCount: storedFiles.length,
+      });
+      return fail(
+        503,
+        "REGISTRATION_UNCONFIRMED",
+        "We couldn't confirm whether your registration was saved. Please don't submit again yet.",
+        { reference: vendorId.slice(0, 8).toUpperCase() },
+      );
+  }
+}
+
+type ReconciliationOutcome =
+  | { kind: "confirmed" }
+  | { kind: "email-owned-by-other-vendor" }
+  | { kind: "unconfirmed"; reason: "not-found" | "mismatch" | "database-unavailable" };
+
+/**
+ * Reads the attempt back by its vendor id, a bounded number of times.
+ * Success is returned only when the stored vendor has the same id, email
+ * and uploaded document ids as this attempt.
+ */
+async function reconcileRegistration({
+  vendorId,
+  email,
+  storedFiles,
+  deps,
+}: SaveFailureContext): Promise<ReconciliationOutcome> {
+  const expectedIds = new Set(storedFiles.map((file) => file.publicId));
+  let reason: "not-found" | "database-unavailable" = "database-unavailable";
+
+  for (const delay of RECONCILIATION.delaysMs) {
+    if (delay) await deps.wait(delay);
+
+    try {
+      const record = await withTimeout(deps.findRegistration(vendorId), deps);
+
+      if (record) {
+        const storedIds = new Set(record.documents.map((doc) => doc.publicId));
+        const matches =
+          record.vendorId === vendorId &&
+          record.email === email &&
+          storedIds.size === expectedIds.size &&
+          [...expectedIds].every((id) => storedIds.has(id));
+
+        return matches ? { kind: "confirmed" } : { kind: "unconfirmed", reason: "mismatch" };
+      }
+
+      const emailOwner = await withTimeout(deps.findVendorIdByEmail(email), deps);
+      if (emailOwner && emailOwner !== vendorId) {
+        return { kind: "email-owned-by-other-vendor" };
+      }
+
+      // Not visible yet. A commit still in flight could appear later, so
+      // check again rather than treating this as a rollback.
+      reason = "not-found";
+    } catch (error) {
+      console.error("[vendor-registration] reconciliation attempt failed", {
+        reference: vendorId,
+        ...toSafeErrorLog(error),
+      });
+    }
+  }
+
+  return { kind: "unconfirmed", reason };
+}
+
+class ReconciliationTimeout extends Error {
+  constructor() {
+    super("Reconciliation attempt timed out");
+    this.name = "ReconciliationTimeout";
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, deps: VendorRegistrationDeps): Promise<T> {
+  return Promise.race([
+    promise,
+    deps.wait(RECONCILIATION.attemptTimeoutMs).then(() => {
+      throw new ReconciliationTimeout();
+    }),
+  ]);
+}
+
+/* ================= Responses ================= */
+
+function duplicateVendor(): VendorRegistrationFailure {
+  return fail(409, "DUPLICATE_VENDOR", "A vendor with this email is already registered.", {
+    fieldErrors: { email: "A vendor with this email is already registered." },
+  });
+}
+
+function serviceUnavailable(): VendorRegistrationFailure {
+  return fail(
+    503,
+    "SERVICE_UNAVAILABLE",
+    "Registration is temporarily unavailable. Nothing was saved. Please try again in a few minutes.",
+  );
+}
+
+function internalError(): VendorRegistrationFailure {
+  return fail(
+    500,
+    "INTERNAL_ERROR",
+    "Something went wrong while submitting your registration. Please try again.",
+  );
+}
+
+/** Deletes files uploaded for a registration that is known not to be saved. */
+async function removeStoredFiles(
+  storedFiles: StoredFile[],
+  deps: VendorRegistrationDeps,
+): Promise<void> {
+  const results = await Promise.allSettled(
+    storedFiles.map((file) => deps.destroyDocument(file.publicId, file.resourceType)),
+  );
+
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      console.error("[vendor-registration] cleanup failed", {
+        publicId: storedFiles[index].publicId,
+        error: toSafeErrorLog(result.reason),
+      });
+    }
+  });
 }
 
 /* ===================================================== */
