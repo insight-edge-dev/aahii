@@ -18,14 +18,37 @@ z.string().url({
 const emptyToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((val) => (val === "" ? undefined : val), schema);
 
+/**
+ * Normalises Indian mobile numbers entered with a country or trunk prefix and
+ * spacing, e.g. "+91 98765 43210", "+91-9876543210", "919876543210" or
+ * "09876543210" all become "9876543210". Anything else is returned with only
+ * whitespace and hyphens removed, so the regex below can reject it.
+ */
+export function normalizeIndianMobile(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+
+  const compact = value.replace(/[\s-]/g, "");
+
+  if (/^\+91\d{10}$/.test(compact)) return compact.slice(3);
+  if (/^91\d{10}$/.test(compact)) return compact.slice(2);
+  if (/^0\d{10}$/.test(compact)) return compact.slice(1);
+
+  return compact;
+}
+
+const mobileNumberSchema = z.preprocess(
+  normalizeIndianMobile,
+  z.string().regex(/^[6-9]\d{9}$/, {
+    message: "Enter a valid 10-digit Indian mobile number (e.g. 98765 43210 or +91 98765 43210)",
+  }),
+);
+
 /* ================= ENUMS ================= */
 
-export const categoryEnum = z.enum([
-  "trader",
-  "manufacturer",
-  "authorised_dealer",
-  "service_provider",
-]);
+export const categoryEnum = z.enum(
+  ["trader", "manufacturer", "authorised_dealer", "service_provider"],
+  { message: "Select a valid vendor category" },
+);
 
 export const establishmentTypeEnum = z.enum([
   "proprietorship",
@@ -36,14 +59,14 @@ export const establishmentTypeEnum = z.enum([
   "llp",
   "society",
   "other",
-]);
+], { message: "Select an establishment type" });
 
 export const gstRegistrationTypeEnum = z.enum([
   "registered",
   "composite",
   "unregistered",
   "exempt",
-]);
+], { message: "Select a GST registration type" });
 
 /* ================= DOCUMENT FLAGS ================= */
 
@@ -57,8 +80,12 @@ const documentFlagsSchema = z.object({
   hasClraRegistration: z.boolean(),
 });
 
-export const msmeTypeEnum = z.enum(["micro", "small", "medium"]);
-export const msmeClassEnum = z.enum(["trading", "service", "manufacturing"]);
+export const msmeTypeEnum = z.enum(["micro", "small", "medium"], {
+  message: "Select an MSME type",
+});
+export const msmeClassEnum = z.enum(["trading", "service", "manufacturing"], {
+  message: "Select an MSME class",
+});
 
 /* ================= ADDRESS ================= */
 
@@ -71,9 +98,7 @@ const registeredAddressSchema = z.object({
     message: "PIN code must be a valid 6-digit number",
   }),
 
-  contactNumber: z.string().regex(/^[6-9]\d{9}$/, {
-    message: "Enter a valid 10-digit mobile number",
-  }),
+  contactNumber: mobileNumberSchema,
 });
 
 const communicationAddressSchema = z.discriminatedUnion(
@@ -90,9 +115,7 @@ const communicationAddressSchema = z.discriminatedUnion(
       pin: z.string().trim().regex(/^[1-9][0-9]{5}$/, {
         message: "PIN code must be a valid 6-digit number",
       }),
-      contactNumber: z.string().regex(/^[6-9]\d{9}$/, {
-        message: "Enter a valid 10-digit mobile number",
-      }),
+      contactNumber: mobileNumberSchema,
     }),
   ]
 );
@@ -163,11 +186,11 @@ const businessDetailsSchema = z.object({
   establishmentType: establishmentTypeEnum,
 
   keyProducts: z.array(z.string().min(2)).min(1, {
-    message: "Select at least one key product",
+    message: "Enter at least one key product",
   }),
 
   specificProducts: z.array(z.string().min(2)).min(1, {
-    message: "Select at least one specific product",
+    message: "Enter at least one specific product",
   }),
 
   hasRelationWithAGIHF: z.boolean(),
@@ -202,15 +225,17 @@ const applicantSchema = z.object({
 /* ================= MAIN ================= */
 
 export const vendorSchema = z.object({
-  category: z.array(categoryEnum).min(1, {
-    message: "Select at least one vendor category",
-  }),
+  category: z
+    .array(categoryEnum)
+    .min(1, { message: "Select at least one vendor category" })
+    // Duplicate categories would violate VendorCategory's unique constraint.
+    .transform((categories) => [...new Set(categories)]),
 
   entityName: z.string().min(2, {
     message: "Entity name must be at least 2 characters",
   }),
 
-  email: z.string().email({
+  email: z.string().trim().toLowerCase().email({
     message: "Enter a valid email address",
   }),
 
@@ -241,3 +266,20 @@ export const vendorSchema = z.object({
 });
 
 export type VendorInput = z.infer<typeof vendorSchema>;
+
+/* ================= FIELD ERRORS ================= */
+
+/** Field path (e.g. "registeredAddress.pin") or document key → message. */
+export type VendorFieldErrors = Record<string, string>;
+
+/** Flattens Zod issues to one message per dotted field path. */
+export function toVendorFieldErrors(error: z.ZodError): VendorFieldErrors {
+  const fieldErrors: VendorFieldErrors = {};
+
+  for (const issue of error.issues) {
+    const key = issue.path.length ? issue.path.map(String).join(".") : "_form";
+    if (!(key in fieldErrors)) fieldErrors[key] = issue.message;
+  }
+
+  return fieldErrors;
+}
